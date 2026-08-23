@@ -98,6 +98,49 @@ class ModelConfig:
         self.hidden_dropout = hidden_dropout
         self.init_std = init_std
 
+        # ----------------------------------------------------------
+        # Input validation — catch architectural errors early
+        # ----------------------------------------------------------
+        if num_attention_heads <= 0:
+            raise ValueError(f"num_attention_heads must be > 0, got {num_attention_heads}")
+        if num_key_value_heads <= 0:
+            raise ValueError(f"num_key_value_heads must be > 0, got {num_key_value_heads}")
+        if num_hidden_layers <= 0:
+            raise ValueError(f"num_hidden_layers must be > 0, got {num_hidden_layers}")
+        if hidden_size <= 0:
+            raise ValueError(f"hidden_size must be > 0, got {hidden_size}")
+        if vocab_size <= 0:
+            raise ValueError(f"vocab_size must be > 0, got {vocab_size}")
+        
+        # GQA constraint: num_attention_heads must be divisible by num_key_value_heads
+        if num_attention_heads % num_key_value_heads != 0:
+            raise ValueError(
+                f"num_attention_heads ({num_attention_heads}) must be divisible by "
+                f"num_key_value_heads ({num_key_value_heads}) for Grouped-Query Attention (GQA)"
+            )
+        
+        # Head dimension constraint
+        if hidden_size % num_attention_heads != 0:
+            raise ValueError(
+                f"hidden_size ({hidden_size}) must be divisible by num_attention_heads ({num_attention_heads}). "
+                f"Got implied head_dim = {hidden_size / num_attention_heads}, but head_dim is {head_dim}"
+            )
+        
+        # MLP expansion constraint
+        if intermediate_size < hidden_size:
+            raise ValueError(
+                f"intermediate_size ({intermediate_size}) should be >= hidden_size ({hidden_size}) "
+                f"for typical MLP expansion (got ratio {intermediate_size / hidden_size:.2f}x)"
+            )
+        
+        # Component type validation
+        if norm_type not in ("rmsnorm", "layernorm"):
+            raise ValueError(f"norm_type must be 'rmsnorm' or 'layernorm', got {norm_type!r}")
+        if mlp_type not in ("swiglu", "gelu"):
+            raise ValueError(f"mlp_type must be 'swiglu' or 'gelu', got {mlp_type!r}")
+        if attn_type not in ("gqa", "mha"):
+            raise ValueError(f"attn_type must be 'gqa' or 'mha', got {attn_type!r}")
+
         # Derived
         self.num_key_value_groups = num_attention_heads // num_key_value_heads
 

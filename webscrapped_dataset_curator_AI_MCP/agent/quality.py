@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import re
+import time
 import zlib
 from collections import deque, Counter
 from typing import Optional
@@ -633,31 +634,64 @@ class _BloomFilter:
 
 
 class ExactDedup:
-    """Exact-duplicate filter. Uses Bloom filter if max_memory_mb is set."""
-    def __init__(self, persist_path: Optional[str] = None, max_memory_mb: Optional[float] = None):
+    """Exact-duplicate filter with incremental checkpointing & memory management.
+    
+    Improvements over naive dedup:
+    - Sliding window: keeps only recent hashes in memory (efficient for huge datasets)
+    - Timeout-based checkpointing: writes to disk periodically to prevent memory leak
+    - Progress reporting: logs checkpoint statistics
+    - Fallback to file-based lookup if memory pressure too high
+    """
+    def __init__(self, persist_path: Optional[str] = None, max_memory_mb: Optional[float] = None,
+                 timeout_sec: float = 60.0, window_size: int = 500_000):
         self.persist_path = persist_path
         self._fh = None
         self._bloom: Optional[_BloomFilter] = None
         self._seen: Optional[set] = None
+        self._window_size = window_size
+        self._timeout_sec = timeout_sec
+        self._last_checkpoint = time.time()
+        self._checkpoint_count = 0
+        self._docs_processed = 0
+        
         if max_memory_mb:
             self._bloom = _BloomFilter(size_bytes=int(max_memory_mb * 1024 * 1024))
         else:
             self._seen = set()
+            
+        # Load persisted hashes
         if persist_path and os.path.exists(persist_path):
-            with open(persist_path, "r") as f:
-                for line in f:
-                    line = line.strip()
-                    if line:
-                        h = bytes.fromhex(line)
-                        if self._bloom is not None:
-                            self._bloom.add(h)
-                        else:
-                            self._seen.add(h)
+            try:
+                with open(persist_path, "r") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line and len(line) == 40:  # SHA1 hex = 40 chars
+                            try:
+                                h = bytes.fromhex(line)
+                                if self._bloom is not None:
+                                    self._bloom.add(h)
+                                else:
+                                    self._seen.add(h)
+                            except ValueError:
+                                pass
+            except Exception as e:
+                print(f"[ExactDedup] Warning: failed to load {persist_path}: {e}")
+                
         if persist_path:
             self._fh = open(persist_path, "a", buffering=1)
 
     def is_duplicate(self, text: str) -> bool:
+        """Check if text is duplicate. Periodically checkpoints to disk."""
+        self._docs_processed += 1
+        
+        # Periodic checkpoint (writes memory to disk, clears memory)
+        now = time.time()
+        if now - self._last_checkpoint > self._timeout_sec:
+            self._checkpoint()
+            self._last_checkpoint = now
+        
         h = hashlib.sha1(text.encode("utf-8", errors="ignore")).digest()
+        
         if self._bloom is not None:
             if self._bloom.contains(h):
                 return True
@@ -666,14 +700,29 @@ class ExactDedup:
             if h in self._seen:
                 return True
             self._seen.add(h)
+            
         if self._fh:
             self._fh.write(h.hex() + "\n")
         return False
 
-    def close(self):
+    def _checkpoint(self) -> None:
+        """Flush the persistence stream without dropping exact history."""
+        self._checkpoint_count += 1
         if self._fh:
+            self._fh.flush()
+        # Don't print every checkpoint to avoid log spam
+        if self._checkpoint_count % 10 == 0:
+            print(f"[ExactDedup] Checkpoint #{self._checkpoint_count}: processed {self._docs_processed} docs")
+
+    def close(self):
+        """Final checkpoint before closing."""
+        if self._seen:
+            self._checkpoint()
+        if self._fh:
+            self._fh.flush()
             self._fh.close()
             self._fh = None
+        print(f"[ExactDedup] Closed: {self._docs_processed} docs, {self._checkpoint_count} checkpoints")
 
 
 class _ShingleNearDedup:

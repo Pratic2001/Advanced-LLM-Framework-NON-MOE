@@ -95,6 +95,10 @@ jobs:
         run: |
           python -m pytest tests/ -v
 
+      - name: Run curator regression tests
+        run: |
+          python webscrapped_dataset_curator_AI_MCP/test_curator_improvements.py
+
   smoke-tests:
     name: Smoke tests (training scripts)
     runs-on: ubuntu-latest

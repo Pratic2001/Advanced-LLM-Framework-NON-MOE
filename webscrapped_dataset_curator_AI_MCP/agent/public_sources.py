@@ -29,7 +29,9 @@ import glob
 import logging
 import os
 import tempfile
-from typing import Iterator, Optional
+import json
+import hashlib
+from typing import Dict, Iterator, List, Optional, Tuple
 
 log = logging.getLogger("dataset_agent.public_sources")
 
@@ -96,6 +98,7 @@ def _str_from_col(row: dict, col_name: Optional[str]) -> Optional[str]:
         return None
     target = col_name.strip().lower()
     for col, val in row.items():
+
         if col.lower() == target and isinstance(val, str) and val.strip():
             return val.strip()
     return None
@@ -421,3 +424,101 @@ def fetch_kaggle_dataset_rows(dataset_ref: str, max_rows: int = 200, column_mapp
                 count += 1
             if count >= max_rows or file_rejected:
                 break
+
+
+_JUNK_DATASET_PATTERNS = {
+    "demo", "example", "test", "tutorial", "toy", "sample", "temp",
+    "tmp", "trial", "debug", "minimal", "small", "tiny", "mock", "stub",
+    "fake", "dummy", "placeholder",
+}
+
+
+class DatasetQualityScorer:
+    """Score sampled datasets before spending time processing their rows."""
+
+    def __init__(self, cache_file: Optional[str] = None):
+        self.cache_file = cache_file or os.path.join(os.getcwd(), ".hf_dataset_scores.json")
+        self._cache: dict[str, int] = {}
+        self._load_cache()
+
+    def _load_cache(self) -> None:
+        try:
+            with open(self.cache_file, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            if isinstance(data, dict):
+                self._cache = {str(key): int(value) for key, value in data.items()}
+        except (OSError, ValueError, TypeError):
+            self._cache = {}
+
+    def _save_cache(self) -> None:
+        try:
+            with open(self.cache_file, "w", encoding="utf-8") as handle:
+                json.dump(self._cache, handle, sort_keys=True)
+        except OSError as exc:
+            log.warning("[hf] could not save dataset score cache: %s", exc)
+
+    @staticmethod
+    def _cache_key(dataset_id: str) -> str:
+        return hashlib.sha256(dataset_id.encode("utf-8")).hexdigest()[:16]
+
+    @staticmethod
+    def _text_lengths(rows: List[dict]) -> List[int]:
+        lengths = []
+        known = {name.lower() for name in _TEXT_COLUMNS + _PROMPT_COLUMNS + _ANSWER_COLUMNS + _CODE_COLUMNS}
+        for row in rows:
+            values = [value for key, value in row.items()
+                      if key.lower() in known and isinstance(value, str) and value.strip()]
+            if values:
+                lengths.append(len(values[0].strip()))
+        return lengths
+
+    def score(self, dataset_id: str, sample_rows: List[dict]) -> int:
+        """Return a deterministic 0-100 score for a representative sample."""
+        key = self._cache_key(dataset_id)
+        if key in self._cache:
+            return self._cache[key]
+        if not sample_rows:
+            return 0
+
+        columns = {key.lower() for row in sample_rows[:10] for key in row}
+        known = ({name.lower() for name in _TEXT_COLUMNS + _PROMPT_COLUMNS + _ANSWER_COLUMNS + _CODE_COLUMNS}
+                 | {name.lower() for name in _CONVERSATION_COLUMNS})
+        score = 50
+        if not columns & known:
+            score -= 35
+        lengths = self._text_lengths(sample_rows[:100])
+        if not lengths:
+            score -= 30
+        elif sum(lengths) / len(lengths) < 50:
+            score -= 20
+        elif sum(lengths) / len(lengths) >= 500:
+            score += 10
+        if len(sample_rows) < 50:
+            score -= 25
+        elif len(sample_rows) >= 100:
+            score += 10
+        if any(pattern in dataset_id.lower() for pattern in _JUNK_DATASET_PATTERNS):
+            score -= 40
+
+        score = max(0, min(100, score))
+        self._cache[key] = score
+        self._save_cache()
+        return score
+
+    def filter_datasets(self, dataset_ids: List[str], sample_rows_dict: Dict[str, List[dict]],
+                        min_score: int = 50) -> Tuple[List[str], Dict[str, int]]:
+        scores = {dataset_id: self.score(dataset_id, sample_rows_dict.get(dataset_id, []))
+                  for dataset_id in dataset_ids}
+        accepted = [dataset_id for dataset_id in dataset_ids if scores[dataset_id] >= min_score]
+        accepted.sort(key=lambda dataset_id: scores[dataset_id], reverse=True)
+        return accepted, scores
+
+
+_quality_scorer: Optional[DatasetQualityScorer] = None
+
+
+def get_dataset_scorer() -> DatasetQualityScorer:
+    global _quality_scorer
+    if _quality_scorer is None:
+        _quality_scorer = DatasetQualityScorer()
+    return _quality_scorer

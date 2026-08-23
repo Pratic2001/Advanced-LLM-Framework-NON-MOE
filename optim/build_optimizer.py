@@ -31,13 +31,16 @@ import torch.nn as nn
 def classify_params(
     model: nn.Module,
     weight_decay: float = 0.1,
-) -> Dict[str, List]:
+) -> Dict[str, List[torch.nn.Parameter]]:
     """
     Classify parameters into groups for AdamW / Muon.
 
     Groups:
         decay:    2D matmul weights (≥2D, not norm/embed/lora_B)
         no_decay: 1D params, norms, embeddings, lora_B
+    
+    Returns:
+        Dict with keys "decay" and "no_decay", each mapping to list of parameters.
     """
     decay, no_decay = [], []
     for name, param in model.named_parameters():
@@ -50,7 +53,7 @@ def classify_params(
     return {"decay": decay, "no_decay": no_decay}
 
 
-def classify_for_muon(model: nn.Module) -> Dict[str, List]:
+def classify_for_muon(model: nn.Module) -> Dict[str, List[torch.nn.Parameter]]:
     """
     Classify parameters for Muon.
 
@@ -59,6 +62,9 @@ def classify_for_muon(model: nn.Module) -> Dict[str, List]:
                     square(ish) matrices that benefit from orthogonalisation
         adamw_group: everything else (embeddings, norms, biases, 1D tensors,
                     lora_B) — stay with AdamW
+    
+    Returns:
+        Dict with keys "muon" and "adamw", each mapping to list of parameters.
     """
     muon_group = []
     adamw_group = []

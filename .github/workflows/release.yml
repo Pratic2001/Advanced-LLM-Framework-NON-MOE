@@ -53,8 +53,34 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  validate:
+    name: Validate release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install pytest numpy httpx tokenizers safetensors
+
+      - name: Compile Python sources
+        run: python -m compileall -q -f . -x '/(node_modules|__pycache__)/'
+
+      - name: Run regression tests
+        run: |
+          python -m pytest tests/ -q
+          python webscrapped_dataset_curator_AI_MCP/test_curator_improvements.py
+
   build-and-push:
     name: Build & push ${{ matrix.name }}
+    needs: validate
     runs-on: ubuntu-latest
     # All secrets are wired through job-level env. GH Actions does NOT
     # expand `secrets.*` inside `strategy.matrix.*` (it errors with

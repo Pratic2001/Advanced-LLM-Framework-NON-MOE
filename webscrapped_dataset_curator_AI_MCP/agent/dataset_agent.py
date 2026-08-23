@@ -82,6 +82,8 @@ import struct
 import sys
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -102,6 +104,10 @@ from quality import passes_extended_sft_quality as _passes_ext_sft
 from quality import detect_language
 from topics import HUB_SEARCH_KEYWORDS, TOPIC_SEEDS
 
+try:
+    import httpx
+except ImportError:
+    httpx = None
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.1")
 LLM_JUDGE_PROMPT_TEMPLATE = os.environ.get(
@@ -202,6 +208,60 @@ class MemoryGovernor:
             else:
                 log.warning("still under pressure after stall -- continuing anyway")
 
+
+# ---------------------------------------------------------------------------
+# Parallel Quality Filter Executor (FAST PATH)
+# ---------------------------------------------------------------------------
+
+class ParallelQualityFilter:
+    """Run synchronous quality filters without blocking the async loop."""
+
+    def __init__(self, num_workers: int = 4):
+        self.executor = ThreadPoolExecutor(max_workers=num_workers, thread_name_prefix="qf_")
+
+    async def filter_batch(self, records: list, filter_fn) -> list:
+        loop = asyncio.get_running_loop()
+
+        def filter_one(record):
+            try:
+                passed, reason = filter_fn(record)
+                return record, passed, reason
+            except Exception as exc:
+                log.debug("quality filter failed: %s", exc)
+                return record, False, str(exc)
+
+        tasks = [loop.run_in_executor(self.executor, filter_one, record) for record in records]
+        return await asyncio.gather(*tasks)
+
+    def shutdown(self):
+        self.executor.shutdown(wait=True)
+
+
+class HFDatasetQualityIntegration:
+    """Integration point for HF dataset quality scoring from public_sources."""
+    
+    def __init__(self):
+        try:
+            from public_sources import get_dataset_scorer
+            self.scorer = get_dataset_scorer()
+        except ImportError:
+            self.scorer = None
+    
+    def score_dataset(self, dataset_id: str, sample_rows: list) -> int:
+        if self.scorer is None:
+            return 50
+        try:
+            return self.scorer.score(dataset_id, sample_rows)
+        except Exception as exc:
+            log.warning("Failed to score %s: %s", dataset_id, exc)
+            return 50
+    
+    def should_skip_dataset(self, dataset_id: str, sample_rows: list, min_score: int = 50) -> bool:
+        score = self.score_dataset(dataset_id, sample_rows)
+        if score < min_score:
+            log.info("Skipping %s due to low quality score (%d/%d)", dataset_id, score, min_score)
+            return True
+        return False
 
 # ---------------------------------------------------------------------------
 # Per-document LLM judge (batched)
