@@ -678,10 +678,13 @@ class ExactDedup:
 
 class _ShingleNearDedup:
     """Fallback near-dedup via shingle-overlap comparison."""
-    def __init__(self, shingle_size: int = 5, threshold: float = 0.8):
+    def __init__(self, shingle_size: int = 5, threshold: float = 0.8,
+                 max_docs: Optional[int] = 10_000):
         self.shingle_size = shingle_size
         self.threshold = threshold
-        self._fingerprints = []
+        self.max_docs = max_docs
+        self._fingerprints: list = []
+        self._counter = 0
 
     def _shingles(self, text: str):
         words = _WORD_RE.findall(text.lower())
@@ -701,10 +704,16 @@ class _ShingleNearDedup:
             union = len(sample | fp)
             if union and inter / union >= self.threshold:
                 return True
-        if len(self._fingerprints) > 5000:
+        if self.max_docs and len(self._fingerprints) >= self.max_docs:
             self._fingerprints.pop(0)
         self._fingerprints.append(sample)
         return False
+
+    def mark_seen(self, text: str) -> None:
+        # Compatibility shim — callers invoke this after a non-duplicate
+        # is_near_duplicate check. The fingerprint was already appended in
+        # is_near_duplicate, so this is a no-op for the shingle backend.
+        return
 
 
 class _MinHashLSHNearDedup:
@@ -744,13 +753,18 @@ class _MinHashLSHNearDedup:
                 pass
         return False
 
+    def mark_seen(self, text: str) -> None:
+        # The LSH backend already inserts the minhash in is_near_duplicate,
+        # so this shim only exists for API symmetry with the shingle fallback.
+        return
+
 
 def NearDedup(shingle_size: int = 5, threshold: float = 0.8, max_docs: Optional[int] = 200_000):
     """Factory: returns datasketch-backed LSH if installed, else shingle fallback."""
     try:
         return _MinHashLSHNearDedup(shingle_size=shingle_size, threshold=threshold, max_docs=max_docs)
     except ImportError:
-        return _ShingleNearDedup(shingle_size=shingle_size, threshold=threshold)
+        return _ShingleNearDedup(shingle_size=shingle_size, threshold=threshold, max_docs=max_docs)
 
 
 class RunState:

@@ -791,7 +791,7 @@ class CategoryRunner:
             return None
 
         # Near dedup
-        n_dup = self.near_dedup.is_duplicate(text)
+        n_dup = self.near_dedup.is_near_duplicate(text)
         if n_dup:
             self.total_dup_skipped += 1
             return None
