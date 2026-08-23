@@ -1,0 +1,39 @@
+{
+  "_doc": "Map of category -> topics list. Categories not listed fall back to CATEGORY_SEEDS. Run with: python llm_dataset_agent.py --topics-file topics_example.json --target-size 50MB --mode sft --out-dir ./data",
+
+  "reasoning": [
+    "logic puzzles",
+    "lateral thinking",
+    "syllogisms",
+    "deduction from everyday scenarios",
+    "counterfactual reasoning",
+    "common-sense inference"
+  ],
+
+  "knowledge": [
+    "world history (1900-present)",
+    "geography capitals and continents",
+    "biology basics",
+    "physics concepts for laypeople",
+    "computer science fundamentals",
+    "famous scientists and their discoveries"
+  ],
+
+  "code": [
+    "Python list comprehensions",
+    "Python dictionary idioms",
+    "Python exception handling patterns",
+    "Python class vs instance attributes",
+    "Python decorators explained",
+    "Python generators and iterators"
+  ],
+
+  "math": [
+    "fractions and ratios",
+    "percentages in word problems",
+    "basic probability",
+    "unit conversions",
+    "linear equations (single variable)",
+    "geometry (area and perimeter)"
+  ]
+}

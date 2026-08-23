@@ -41,6 +41,10 @@ _HARD_SEQUENCE_CAP = 16384
 DEFAULT_CATEGORIES = ["reasoning", "knowledge", "code", "math"]
 DEFAULT_QUESTIONS_PER_CATEGORY = 5
 
+# Set in main() so _persist_node can recover out_dir even if LangGraph's
+# conditional edges drop it from state.
+_PERSIST_OUT_DIR: str = ""
+
 
 # ---------------------------------------------------------------------------
 # Pydantic schema for a single choice record (lazy import only at use sites)
@@ -61,6 +65,7 @@ class HybridState(TypedDict, total=False):
     hard_cap: int                   # hard cap (constant, but stored here for clarity)
     reasoning_required: bool        # whether to include a "thinking" field
     seed_topics: list
+    out_dir: str                    # output directory (carried through every node)
 
     # Graph-produced
     plan: Optional[list]            # list of question specs across all categories
@@ -75,15 +80,20 @@ class HybridState(TypedDict, total=False):
 
 
 @lru_cache(maxsize=1)
-def _get_chat_model(model: str):
-    """Return a ChatOllama bound to the named reasoning/chat model."""
+def _get_chat_model(model: str, num_predict: int = 4096):
+    """Return a ChatOllama bound to the named reasoning/chat model.
+
+    Hard timeouts prevent a single bad request from wedging the whole
+    generator run; call sites retry per-spec instead of stalling.
+    """
     from langchain_ollama import ChatOllama
 
     return ChatOllama(
         model=model,
         base_url=OLLAMA_URL,
         temperature=0.4,
-        num_predict=4096,
+        num_predict=num_predict,
+        timeout=60,
     )
 
 
@@ -162,7 +172,8 @@ def _seed_topic_for(category: str) -> str:
 def _plan_questions(state: HybridState) -> dict:
     """Ask the model to produce a JSON list of question specs across all
     categories. Each spec = {category, topic, difficulty}."""
-    model = _get_chat_model(state["model"])
+    # Plan can be JSON-heavy; request more output tokens than per-record synthesis.
+    model = _get_chat_model(state["model"], num_predict=8192)
     categories = state["categories"]
     n = state["questions_per_category"]
 
@@ -193,15 +204,22 @@ def _plan_questions(state: HybridState) -> dict:
         for s in parsed
         if isinstance(s, dict) and s.get("category") in categories
     ]
-    # backstop: if the model produced nothing usable, fall back to deterministic seeds
-    if not plan:
-        plan = [
-            {"category": c, "topic": _seed_topic_for(c), "difficulty": "medium"}
-            for c in categories
-            for _ in range(n)
-        ]
+    # Backstop: model under-produces, top up with deterministic seeds so we
+    # still reach questions_per_category without blocking on retries.
+    target_total = n * len(categories)
+    if len(plan) < target_total:
+        diffs = ["easy", "medium", "hard"]
+        i = 0
+        while len(plan) < target_total:
+            cat = categories[len(plan) % len(categories)]
+            plan.append({
+                "category": cat,
+                "topic": _seed_topic_for(cat) + f" #{i}",
+                "difficulty": diffs[i % len(diffs)],
+            })
+            i += 1
     # hard-truncate to the requested total so we don't blow the budget
-    plan = plan[: n * len(categories)]
+    plan = plan[:target_total]
     return {"plan": plan, "attempt_counts": {}}
 
 
@@ -307,7 +325,9 @@ def _persist_node(state: HybridState) -> dict:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from quality import ShardWriter  # type: ignore
 
-    out_dir = state["out_dir"]  # type: ignore[index]
+    # LangGraph conditional edges can drop keys that a prior node didn't echo
+    # back; fall back to the closure-captured out_dir if state didn't carry it.
+    out_dir = state.get("out_dir") or _PERSIST_OUT_DIR
     writers: dict = {}
     for r in state.get("records") or []:
         cat = str(r.get("category", "knowledge"))
@@ -391,6 +411,10 @@ def main() -> int:
     soft = max(64, int(args.sequence_length))
     hard_cap = min(_HARD_SEQUENCE_CAP, soft)
 
+    # Persist-node fallback if LangGraph drops the key along a conditional edge.
+    global _PERSIST_OUT_DIR
+    _PERSIST_OUT_DIR = args.out_dir
+
     state: HybridState = {
         "model": args.model,
         "categories": categories,
@@ -398,13 +422,12 @@ def main() -> int:
         "sequence_length": soft,
         "hard_cap": hard_cap,
         "reasoning_required": not args.no_reasoning,
+        "out_dir": args.out_dir,
         "plan": None,
         "records": [],
         "failures": 0,
         "attempt_counts": {},
     }
-    # out_dir is read inside persist_node; stash on state via a side-channel kwarg
-    state["out_dir"] = args.out_dir  # type: ignore[typeddict-unknown-key]
 
     app = _build_graph()
     final = app.invoke(state)

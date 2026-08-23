@@ -31,10 +31,11 @@ jobs:
       - name: Compile all Python files
         run: |
           # Exclude vendored/generated dirs: npm-installed Python helpers and
-          # bytecode cache. Everything else must parse under every supported
-          # Python (see the AST scan below for the rationale).
+          # bytecode cache. The curator subproject (webscrapped_dataset_curator_AI_MCP)
+          # is now compiled too so the new llm_dataset_agent + hybrid_choice_curator
+          # scripts are caught by the syntax gate.
           python -m compileall -q -f . \
-            -x '/(node_modules|__pycache__|webscrapped_dataset_curator_AI_MCP)/'
+            -x '/(node_modules|__pycache__)/'
           echo "All Python files compile cleanly."
 
       # Pyflakes-style undefined-name / unused-import scan without a hard
@@ -47,11 +48,10 @@ jobs:
 
           errors = []
           for p in pathlib.Path(".").rglob("*.py"):
-              # Skip vendored / generated code: bytecode cache, the UI's
-              # npm-installed Python helpers (flatted.py etc.), and the
-              # webscraper subproject which has its own CI.
-              if any(part in {"__pycache__", ".git", "node_modules",
-                              "webscrapped_dataset_curator_AI_MCP"} for part in p.parts):
+              # Skip vendored / generated code: bytecode cache and the UI's
+              # npm-installed Python helpers (flatted.py etc.). The curator
+              # subproject is scanned alongside the main repo.
+              if any(part in {"__pycache__", ".git", "node_modules"} for part in p.parts):
                   continue
               try:
                   tree = ast.parse(p.read_text())
