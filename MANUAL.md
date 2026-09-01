@@ -438,11 +438,21 @@ learns to close its own special tokens. Here's why, and how to avoid it:
     dropped, `pack_sft.py` will print a warning — raise `--seq-length`, or
     curate shorter prompts/answers, rather than training on a small,
     truncation-biased subset of your data.
-- **GRPO/DPO packing** only tokenizes the *prompt* (not the completion), so
-  there's no closing-token risk at pack time — but the prompt format must
-  still match what SFT trained on, and generation/training `--seq-len` must
-  be long enough for the model to actually emit its closing tokens during
-  rollouts.
+- **GRPO packing (`pack_grpo.py`)** only tokenizes the *prompt* (not the
+  completion), so there's no risk of losing a closing token — but there is
+  an analogous **opening**-token risk: the packed prompt is
+  `[user turn][<|im_start|>assistant\n][EOS]`, and a long prompt truncated
+  naively from the tail could strip the assistant-turn prefix that cues
+  generation, handing the model a prompt shape it never saw during SFT and
+  corrupting rollouts/rewards from the first step. `pack_grpo.py` truncates
+  only the prompt body and always keeps the assistant prefix + EOS intact,
+  dropping (not corrupting) prompts that don't leave room for either. Watch
+  its log for `Dropped N/M records` the same way as `pack_sft.py`.
+- **DPO packing (`pack_dpo.py`)** currently has no `--seq-length`/truncation
+  flag at all — full prompt/chosen/rejected sequences are packed as-is, so
+  there's no truncation-caused closing-token risk here. Training's own
+  `--seq-len` still needs to be long enough to fit the packed examples,
+  or `train_dpo.py` will need to handle/skip over-length examples itself.
 
 **Rule of thumb:** set the packer's `--seq-length` to comfortably cover your
 p95 example length *including* template tokens (`<|im_start|>...`,
@@ -583,6 +593,16 @@ python data/pack_sft.py \
 
 Packs `{prompt, answer}` JSONL into memmap + answer strings for reward computation.
 
+> **Short-context training:** if a prompt doesn't fit `--seq-length`/
+> `--max-len-per-example`, `pack_grpo.py` truncates the *prompt body* while
+> always preserving the assistant-turn prefix (`<|im_start|>assistant\n`)
+> that cues generation, plus the trailing EOS. Without this, truncation
+> could silently strip the assistant cue and hand the model a prompt shape
+> it never saw during SFT — corrupting GRPO rollouts/rewards from the first
+> step. Examples with no room even for a minimal prompt + assistant prefix
+> + EOS are dropped; watch the packer log for `Dropped N/M records`. See
+> §4.0 for details.
+
 ```bash
 # Basic
 python data/pack_grpo.py \
@@ -621,7 +641,7 @@ python data/pack_grpo.py \
 | `--cache-dir` | `./packed` | Output directory |
 | `--val-fraction` | `0.0` | Validation fraction |
 | `--worker` / `--num-workers` | `0` / `1` | Multi-process packing |
-| `--max-len-per-example` | `2048` | Max tokens per example before truncation |
+| `--max-len-per-example` | `2048` | Max tokens per prompt. Prompts that don't fit — even after trimming the body — while keeping the assistant prefix + EOS intact are dropped, not truncated into a broken shape |
 
 ### 4D. DPO Packing
 

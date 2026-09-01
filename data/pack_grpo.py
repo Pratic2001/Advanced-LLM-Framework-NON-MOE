@@ -115,9 +115,13 @@ def tokenize_prompt(
     tokenizer,
     eos_id: int,
     max_len: int = 0,
-) -> List[int]:
+) -> Optional[List[int]]:
     """
     Tokenize the prompt portion of a GRPO record.
+
+    Returns None if --seq-length is too small to fit even a minimal user
+    turn plus the assistant prefix + EOS (see truncation note below) — the
+    caller should skip/drop this record rather than pack a broken prompt.
 
     The tokenized sequence is:
         [user_turn] [assistant_turn_prefix] [EOS]
@@ -154,13 +158,42 @@ def tokenize_prompt(
 
     token_ids = tokenizer.encode(full_text).ids
 
-    # Truncate if necessary
-    if max_len > 0:
-        token_ids = token_ids[:max_len]
-
     # NOTE: no uint16 clamping here — tokens are written as uint32 so the
     # full vocab is representable (silently clipping token IDs >= 65536 would
     # corrupt data for any tokenizer with a vocab larger than 65k).
+
+    # Truncate if necessary, ALWAYS preserving the tail of full_text: the
+    # user turn's closing suffix (e.g. "<|im_end|>\n") and the assistant
+    # turn prefix (e.g. "<|im_start|>assistant\n"). Naively slicing
+    # token_ids[:max_len] cuts from the END, so a long prompt at a small
+    # --seq-length would silently drop BOTH of those — the model would be
+    # shown a prompt that never closes the user turn and never cues
+    # assistant generation at all. That's a worse, more direct cause of
+    # off-distribution rollouts than the SFT truncation bug this mirrors
+    # (see docstring above): GRPO would be sampling completions for a
+    # prompt shape the model never saw during SFT.
+    if max_len > 0 and len(token_ids) + 1 > max_len:  # +1 for the EOS below
+        suffix_ids = tokenizer.encode(assistant_prefix).ids
+        reserved = len(suffix_ids) + 1  # +1 for the trailing EOS
+        min_head = 8  # keep a minimal slice of the user turn for context
+
+        head_budget = max_len - reserved
+        if head_budget < min_head:
+            # --seq-length is too small to fit even a minimal user turn
+            # plus the assistant prefix + EOS. Truncating further would
+            # produce a prompt with no assistant cue at all — drop the
+            # record instead of packing a broken prompt (mirrors
+            # pack_sft.py's tokenize_record dropping behavior).
+            return None
+
+        if token_ids[-len(suffix_ids):] == suffix_ids:
+            head_ids = token_ids[:-len(suffix_ids)]
+        else:
+            # Tokenization boundary mismatch (rare BPE merge edge case) —
+            # fall back to appending suffix_ids unconditionally so the
+            # assistant cue is still guaranteed to be present.
+            head_ids = token_ids
+        token_ids = head_ids[:head_budget] + suffix_ids
 
     # Append EOS separator
     token_ids.append(eos_id)
@@ -172,19 +205,30 @@ def tokenize_prompt(
 # Two-pass packing
 # ---------------------------------------------------------------------------
 
-def count_tokens(files: List[str], recipe: TrainingRecipe, tokenizer, eos_id: int, max_len: int = 0) -> Tuple[int, List[int]]:
+def count_tokens(files: List[str], recipe: TrainingRecipe, tokenizer, eos_id: int, max_len: int = 0) -> Tuple[int, List[int], int, int]:
     """
     Pass 1: count total tokens and per-record lengths.
 
+    Records for which tokenize_prompt() returns None (--seq-length too
+    small to fit a minimal user turn + assistant prefix + EOS) are skipped
+    and NOT counted into per_record_lengths — write_shard() below applies
+    the identical skip so the two passes stay index-aligned.
+
     Returns:
-        (total_tokens, per_record_lengths)
+        (total_tokens, per_record_lengths, n_seen, n_dropped)
     """
     per_record: List[int] = []
+    n_seen = 0
+    n_dropped = 0
     for _fp, _ln, rec in _read_records(files):
+        n_seen += 1
         token_ids = tokenize_prompt(rec, recipe, tokenizer, eos_id, max_len)
+        if token_ids is None:
+            n_dropped += 1
+            continue
         per_record.append(len(token_ids))
     total = sum(per_record)
-    return total, per_record
+    return total, per_record, n_seen, n_dropped
 
 
 def write_shard(
@@ -208,6 +252,10 @@ def write_shard(
     reference writer in train_grpo's smoke test.
 
     If *record_indices* is provided, only those records are written.
+    ``record_counter`` only advances for records tokenize_prompt() didn't
+    drop, mirroring count_tokens() above — this keeps *record_indices*
+    (computed from count_tokens' per_record_lengths) pointing at the same
+    logical records in both passes.
 
     Returns:
         (records_written, total_answers_written)
@@ -221,11 +269,16 @@ def write_shard(
 
     with open(tokens_path, "wb") as f:
         for _fp, _ln, rec in _read_records(files):
+            token_ids = tokenize_prompt(rec, recipe, tokenizer, eos_id, max_len)
+            if token_ids is None:
+                # Dropped record — was not counted in count_tokens() either,
+                # so record_counter must not advance here.
+                continue
+
             if want is not None and record_counter not in want:
                 record_counter += 1
                 continue
 
-            token_ids = tokenize_prompt(rec, recipe, tokenizer, eos_id, max_len)
             f.write(len(token_ids).to_bytes(4, "little"))
             f.write(np.asarray(token_ids, dtype=np.uint32).tobytes())
             tokens_written += len(token_ids)
@@ -318,9 +371,23 @@ def pack_grpo(args: argparse.Namespace) -> None:
 
     # --- Pass 1: count ---
     log.info("Pass 1: counting tokens ...")
-    total_tokens, per_record_lengths = count_tokens(files, recipe, tokenizer, eos_id, max_len)
+    total_tokens, per_record_lengths, n_seen, n_dropped = count_tokens(
+        files, recipe, tokenizer, eos_id, max_len
+    )
     num_records = len(per_record_lengths)
     log.info("Total tokens: %d (%d records)", total_tokens, num_records)
+    if n_seen > 0 and n_dropped > 0:
+        drop_pct = 100.0 * n_dropped / n_seen
+        log.info("Dropped %d/%d records (%.1f%%) — --seq-length %d left no "
+                  "room for a minimal user turn + assistant prefix + EOS "
+                  "after reserving the closing/opening special tokens.",
+                  n_dropped, n_seen, drop_pct, max_len)
+        if drop_pct > 20.0:
+            log.warning("Dropping %.1f%% of prompts at --seq-length %d. "
+                        "Raise --seq-length (or --max-len-per-example), or "
+                        "shorten your prompts, so GRPO rollouts see the same "
+                        "prompt shape the model was SFT-trained on.",
+                        drop_pct, max_len)
 
     if total_tokens == 0:
         log.error("No tokens found — check your data files.")
