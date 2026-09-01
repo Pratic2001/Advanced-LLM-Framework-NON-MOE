@@ -155,7 +155,11 @@ def tokenize_record(
         [user_turn_tokens] [assistant_turn_tokens] [EOS]
         [      0 ... 0   ] [      1 ... 1        ] [ 0 ]
 
-    Returns None if the formatted example is empty or exceeds max_len.
+    Returns None if the formatted example is empty, or if it needs
+    truncation but there isn't enough room left for a meaningful answer
+    plus its closing turn suffix (e.g. "<|im_end|>\n") once max_len is
+    applied. Examples are dropped rather than truncated into a form that
+    never closes the assistant turn — see the truncation block below.
     """
     prompt = rec.get("prompt", "").strip()
     thinking = rec.get("thinking", "").strip()
@@ -180,16 +184,47 @@ def tokenize_record(
     # to 65535 would silently corrupt token ids above that range for large
     # vocabs. Writing the full ids relies on the caller's dtype selection.
 
-    # Truncate if necessary, preserving at least a few answer tokens
+    # Truncate if necessary, ALWAYS preserving the closing turn suffix
+    # (e.g. "<|im_end|>\n"). Naively slicing assistant_ids from the front
+    # chops off the closing special tokens on every truncated example —
+    # at short --seq-length values (e.g. 256) this can be most of the
+    # dataset, so the model is trained almost exclusively on examples that
+    # never close a turn. It then never learns to emit <|im_end|> (or
+    # </think> in reasoning mode), which is exactly why DPO/GRPO break
+    # downstream: the policy can't produce well-formed stop sequences.
     if max_len > 0:
-        total = len(user_ids) + len(assistant_ids)
+        total = len(user_ids) + len(assistant_ids) + 1  # +1 for trailing EOS
         if total > max_len:
-            budget = max_len - len(user_ids)
-            if budget < 32:
-                user_ids = user_ids[:max_len - min(32, len(assistant_ids))]
-                assistant_ids = assistant_ids[:32]
+            suffix_ids = tokenizer.encode(recipe.turn_suffix_assistant).ids
+            reserved = len(suffix_ids) + 1  # +1 for the trailing EOS below
+            min_user = 8   # keep a minimal slice of the prompt for context
+            min_body = 8   # keep a minimal slice of the answer before closing
+
+            # Shrink an overly long prompt first, leaving room for a
+            # meaningful assistant body + closing tokens.
+            max_user_len = max(min_user, max_len - reserved - min_body)
+            if len(user_ids) > max_user_len:
+                user_ids = user_ids[:max_user_len]
+
+            body_budget = max_len - len(user_ids) - reserved
+            if body_budget < min_body:
+                # Not enough room left for a real answer plus its closing
+                # tokens — drop the example rather than emit one with no
+                # <|im_end|> (a malformed training signal is worse than a
+                # dropped example).
+                return None
+
+            # assistant_ids = [prefix] + [body] + [suffix]; keep the
+            # (untouched) closing suffix and only truncate what precedes it.
+            if suffix_ids and assistant_ids[-len(suffix_ids):] == suffix_ids:
+                body_ids = assistant_ids[:-len(suffix_ids)]
             else:
-                assistant_ids = assistant_ids[:budget]
+                # Tokenization of the suffix in isolation didn't match the
+                # tail of assistant_ids (can happen due to BPE merge
+                # boundary effects) — fall back to appending suffix_ids
+                # unconditionally so the closing tokens are still guaranteed.
+                body_ids = assistant_ids
+            assistant_ids = body_ids[:body_budget] + suffix_ids
 
     # Build token sequence: user + assistant + EOS
     token_ids = user_ids + assistant_ids + [eos_id]
@@ -271,10 +306,14 @@ def pack_worker_shard(
     total_train = 0
     total_val = 0
     n_records = 0
+    n_seen = 0
+    n_dropped = 0
 
     for _fp, rec in _read_records(shard_paths):
+        n_seen += 1
         result = tokenize_record(rec, recipe, tokenizer, eos_id, max_len=max_len_per_example)
         if result is None:
+            n_dropped += 1
             continue
         ids, _ = result
         n_tok = len(ids)
@@ -288,6 +327,19 @@ def pack_worker_shard(
              worker + 1, num_workers, n_records, time.time() - t0)
     log.info("Worker %d/%d: train tokens: %d  val tokens: %d",
              worker + 1, num_workers, total_train, total_val)
+    if n_seen > 0 and n_dropped > 0:
+        drop_pct = 100.0 * n_dropped / n_seen
+        log.info("Worker %d/%d: dropped %d/%d records (%.1f%%) — either empty "
+                  "or too long to fit --seq-length %d with a meaningful "
+                  "answer + closing tokens intact.",
+                  worker + 1, num_workers, n_dropped, n_seen, drop_pct, max_len_per_example)
+        if drop_pct > 20.0:
+            log.warning("Worker %d/%d: dropping %.1f%% of records at "
+                        "--seq-length %d. Consider raising --seq-length, or "
+                        "curating shorter prompt/answer pairs, so the model "
+                        "sees complete examples ending in the closing "
+                        "special tokens (needed for DPO/GRPO to work).",
+                        worker + 1, num_workers, drop_pct, max_len_per_example)
 
     # ---- allocate memmap files on disk (no RAM)
     if total_train > 0:
@@ -436,6 +488,14 @@ def pack_sft(args: argparse.Namespace) -> None:
     # Max length
     max_len = args.seq_length if args.seq_length is not None else args.max_len_per_example
     log.info("Max tokens per example: %d", max_len)
+    if max_len < 128:
+        log.warning("--seq-length/--max-len-per-example=%d is small. Examples "
+                     "that don't fit are now dropped (not silently truncated) "
+                     "so every packed example still ends with its closing "
+                     "special tokens (e.g. <|im_end|>, </think>). Watch the "
+                     "'dropped' stats below — if too many examples are being "
+                     "dropped, raise --seq-length or shorten your prompts/answers.",
+                     max_len)
 
     if args.worker >= args.num_workers:
         log.error("--worker (%d) must be < --num-workers (%d)", args.worker, args.num_workers)

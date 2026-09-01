@@ -257,6 +257,15 @@ python infer.py \
     --prompt "Hello, world!" --interactive
 ```
 
+> ⚠️ **Training with a short `--seq-len` (e.g. 256)?** Make sure the packer's
+> `--seq-length` (Step 3 above) covers your prompt + answer + closing
+> special tokens (`<|im_end|>`, `</think>`). If examples don't fit, they're
+> dropped rather than corrupted — but too small a `--seq-length` can drop
+> most of your dataset and starve the model of the closing tokens it needs
+> for DPO/GRPO to work. See [MANUAL.md §4.0](./MANUAL.md#40-choosing---seq-length-correctly-read-this-before-short-context-training)
+> for the full explanation and rule of thumb.
+
+
 ### 🧪 Smoke Tests (No Data Needed)
 
 ```bash

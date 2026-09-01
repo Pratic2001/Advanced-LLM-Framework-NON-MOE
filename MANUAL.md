@@ -404,6 +404,56 @@ python webscrapped_dataset_curator_AI_MCP/agent/dataset_agent.py \
 
 Raw JSONL shards must be packed into memmap `.bin` files before training.
 
+### 4.0 Choosing `--seq-length` correctly (read this before short-context training)
+
+`--seq-length` (and its per-stage aliases `--max-seq-len-pretrain` /
+`--max-len-per-example`) controls how many tokens a single document/example
+is allowed to use during packing. Getting this wrong at small values (e.g.
+`256`) is the #1 cause of DPO/GRPO failing later, because the model never
+learns to close its own special tokens. Here's why, and how to avoid it:
+
+- **Pretrain packing (`pack_pretrain.py`, `pack_dataset.py`)** truncates each
+  document to `--seq-length` tokens and then appends `<|endoftext|>`. A
+  truncated document still ends in a valid EOS, so this stage is safe at any
+  `--seq-length` — it just wastes tokens if documents are much longer than
+  the cap.
+- **SFT packing (`pack_sft.py`)** is the risky one. Each example is
+  `[user turn] [assistant turn] [EOS]`, and the assistant turn itself ends
+  with closing special tokens (`</think>` in reasoning mode, then
+  `<|im_end|>`). If `--seq-length`/`--max-len-per-example` is too small for
+  your prompts + thinking + answers, older packers would blindly cut the
+  assistant turn from the front — throwing away the closing tokens on every
+  truncated example. Train on enough of those and the model never sees
+  `<|im_end|>`/`</think>` in a loss-masked position, so it never learns to
+  stop — which is exactly why DPO/GRPO break (the policy can't produce a
+  well-formed stop sequence to reward or penalize).
+  - `pack_sft.py` now guarantees this can't happen silently: when an example
+    doesn't fit, it truncates the *thinking/answer body* first while always
+    keeping the closing suffix (`<|im_end|>\n`, `</think>` when applicable)
+    intact. If there still isn't room for a meaningful answer plus its
+    closing tokens, the **example is dropped** instead of being packed in a
+    broken form.
+  - Packing logs how many records were dropped and why. Watch for lines like
+    `dropped N/M records (X%)`. If more than ~20% of your data is being
+    dropped, `pack_sft.py` will print a warning — raise `--seq-length`, or
+    curate shorter prompts/answers, rather than training on a small,
+    truncation-biased subset of your data.
+- **GRPO/DPO packing** only tokenizes the *prompt* (not the completion), so
+  there's no closing-token risk at pack time — but the prompt format must
+  still match what SFT trained on, and generation/training `--seq-len` must
+  be long enough for the model to actually emit its closing tokens during
+  rollouts.
+
+**Rule of thumb:** set the packer's `--seq-length` to comfortably cover your
+p95 example length *including* template tokens (`<|im_start|>...`,
+`<|im_end|>\n`, `<think>...</think>`), and set training's own `--seq-len`
+(the context window used by `train_sft.py`/`train_grpo.py`/`train_dpo.py`)
+to the same value or higher. If you must train at a short context (e.g.
+`256`) for a small/experimental model, prefer curating shorter examples over
+shrinking `--seq-length` further — a lower drop rate at a longer
+`--seq-length` beats a higher throughput at the cost of a model that never
+learns to close its turns.
+
 ### 4A. Pretrain Packing
 
 ```bash
@@ -462,6 +512,16 @@ python data/pack_pretrain.py \
 
 Packs `{prompt, thinking, answer}` JSONL into tokens + loss-mask memmap with recipe-aware formatting.
 
+> **Short-context training (e.g. `--seq-length 256`):** examples that don't
+> fit are no longer silently truncated from the front of the assistant turn.
+> `pack_sft.py` truncates the thinking/answer body while always preserving
+> the closing special tokens (`</think>`, `<|im_end|>`), and **drops** any
+> example that has no room left for a meaningful answer plus its closing
+> tokens. Check the packer's log output for `dropped N/M records (X%)` — if
+> the drop rate is high, raise `--seq-length` or shorten your source
+> examples. See §4.0 for the full explanation of why this matters for
+> DPO/GRPO.
+
 ```bash
 # Basic
 python data/pack_sft.py \
@@ -495,6 +555,14 @@ python data/pack_sft.py \
     --tokenizer ./tokenizer \
     --cache-dir ./sft_packed \
     --max-len-per-example 1024
+
+# Short-context training — pack at 256 tokens/example. Watch the log for
+# "dropped N/M records" and raise --seq-length if too many are dropped.
+python data/pack_sft.py \
+    --data-dir ./sft_data \
+    --tokenizer ./tokenizer \
+    --cache-dir ./sft_packed \
+    --seq-length 256
 ```
 
 **Arguments:**
@@ -506,9 +574,10 @@ python data/pack_sft.py \
 | `--cache-dir` | `./packed` | Output directory |
 | `--val-fraction` | `0.01` | Validation fraction |
 | `--worker` / `--num-workers` | `0` / `1` | Multi-process packing |
-| `--max-len-per-example` | `2048` | Max tokens per example before truncation |
+| `--max-len-per-example` | `2048` | Max tokens per example. Examples that don't fit — even after trimming the thinking/answer body — while keeping the closing `<|im_end|>`/`</think>` tokens intact are dropped, not truncated into a broken form |
 | `--seq-length` | `None` | Shorthand for `--max-len-per-example` |
 | `--recipe` / `--mode` | `None` | Recipe or mode |
+
 
 ### 4C. GRPO Packing
 
