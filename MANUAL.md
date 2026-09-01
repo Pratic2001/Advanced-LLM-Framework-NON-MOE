@@ -448,11 +448,18 @@ learns to close its own special tokens. Here's why, and how to avoid it:
   only the prompt body and always keeps the assistant prefix + EOS intact,
   dropping (not corrupting) prompts that don't leave room for either. Watch
   its log for `Dropped N/M records` the same way as `pack_sft.py`.
-- **DPO packing (`pack_dpo.py`)** currently has no `--seq-length`/truncation
-  flag at all — full prompt/chosen/rejected sequences are packed as-is, so
-  there's no truncation-caused closing-token risk here. Training's own
-  `--seq-len` still needs to be long enough to fit the packed examples,
-  or `train_dpo.py` will need to handle/skip over-length examples itself.
+- **DPO packing (`pack_dpo.py`)** now enforces `--seq-length`/
+  `--max-len-per-example` too (default `2048`). This one matters more than
+  it looks: `train_dpo.py`'s loader concatenates `prompt + completion` with
+  **no cap** against the model's `max_position_embeddings` — RoPE computes
+  angles from raw position ids rather than a fixed-size cache, so an
+  over-length example doesn't error, it silently extrapolates past the
+  trained context and quietly degrades quality. `pack_dpo.py` is therefore
+  the *only* place sequence length is enforced for DPO — always set it
+  `<=` your training `--seq-len`. When truncation is needed, the prompt is
+  trimmed first (preserving the assistant-prefix cue), then chosen/rejected
+  bodies are trimmed to the shared remaining budget; triples that don't
+  fit are dropped, not silently packed oversized.
 
 **Rule of thumb:** set the packer's `--seq-length` to comfortably cover your
 p95 example length *including* template tokens (`<|im_start|>...`,
@@ -647,6 +654,22 @@ python data/pack_grpo.py \
 
 Packs `{prompt, chosen, rejected}` preference triples into three memmap files.
 
+> **Sequence length enforcement:** `train_dpo.py`'s loader concatenates
+> `prompt + completion` at load time with **no cap** against the model's
+> `max_position_embeddings` — RoPE computes angles directly from position
+> ids rather than a fixed-size cache, so an over-length example won't
+> error, it will silently extrapolate past the trained context and degrade
+> quality with no warning. `pack_dpo.py` is the only place this can be
+> enforced: set `--seq-length` (or `--max-len-per-example`) to your
+> training `--seq-len` and every packed `(prompt+chosen)` and
+> `(prompt+rejected)` pair is guaranteed to fit. When truncation is needed,
+> the prompt body is trimmed first while always keeping the assistant-turn
+> prefix (`<|im_start|>assistant\n`) that cues generation intact, then
+> chosen/rejected bodies are trimmed to the remaining shared budget (safe,
+> since EOS is appended after truncation). Triples with no room left for a
+> meaningful completion are dropped — watch the packer log for
+> `Dropped N/M triples`. See §4.0 for the full explanation.
+
 ```bash
 # Basic
 python data/pack_dpo.py \
@@ -674,6 +697,14 @@ python data/pack_dpo.py \
     --tokenizer ./tokenizer \
     --cache-dir ./dpo_packed \
     --val-fraction 0.01
+
+# Short-context training — cap packed (prompt+completion) at 256 tokens to
+# match training --seq-len. Watch the log for "Dropped N/M triples".
+python data/pack_dpo.py \
+    --data-dir ./dpo_data \
+    --tokenizer ./tokenizer \
+    --cache-dir ./dpo_packed \
+    --seq-length 256
 ```
 
 **Arguments:**
@@ -685,6 +716,8 @@ python data/pack_dpo.py \
 | `--cache-dir` | `./dpo_packed` | Output directory |
 | `--val-fraction` | `0.0` | Validation fraction |
 | `--worker` / `--num-workers` | `0` / `1` | Multi-process packing |
+| `--max-len-per-example` | `2048` | Max tokens per packed `prompt+completion+EOS`. This is the ONLY sequence-length enforcement in the DPO pipeline — set `<=` your training `--seq-len`. Triples that don't fit even after truncation (preserving the assistant prefix) are dropped, not silently overshot |
+| `--seq-length` | `None` | Shorthand for `--max-len-per-example` |
 | `--recipe` / `--mode` | `None` | Recipe or mode |
 
 ---
