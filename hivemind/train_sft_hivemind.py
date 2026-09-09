@@ -162,9 +162,11 @@ class PackedSFTLoader:
     """
     Streams packed SFT token arrays and loss masks from disk.
 
-    Expects files:
-      - ``packed_sft_{split}_*.bin``  — token IDs (uint16)
-      - ``packed_sft_mask_{split}_*.bin`` — loss masks (uint8, 1 = compute loss)
+    Expects files (as written by ``data/pack_sft.py``):
+      - ``sft_{split}_tokens*.bin`` — token IDs (uint16, or uint32 when
+        vocab_size > 65536 — the on-disk dtype is read from
+        ``sft_manifest*.json``'s ``dtype_t`` field, not assumed)
+      - ``sft_{split}_mask*.bin`` — loss masks (uint8, 1 = compute loss)
 
     Yields (input_ids, labels, attention_mask) per batch.
     """
@@ -184,27 +186,40 @@ class PackedSFTLoader:
         self.batch_size = batch_size
         self.pad_id = pad_id
 
-        # Find token files
+        # Find token files. data/pack_sft.py writes
+        # "sft_{split}_tokens.w{worker}-of-{num_workers}.bin" and
+        # "sft_{split}_mask.w{worker}-of-{num_workers}.bin" (see
+        # pack_worker_shard() in data/pack_sft.py) — NOT "packed_sft_*".
+        # The previous "packed_sft_*"/"packed_sft_mask_*" patterns here never
+        # matched any file pack_sft.py actually produces, so this loader
+        # always raised FileNotFoundError against real packed SFT data.
         token_patterns = sorted(glob.glob(
-            os.path.join(data_dir, f"packed_sft_{split}*.bin")
+            os.path.join(data_dir, f"sft_{split}_tokens*.bin")
         ))
         mask_patterns = sorted(glob.glob(
-            os.path.join(data_dir, f"packed_sft_mask_{split}*.bin")
+            os.path.join(data_dir, f"sft_{split}_mask*.bin")
         ))
-        if not token_patterns:
-            # Try without split prefix
-            token_patterns = sorted(glob.glob(
-                os.path.join(data_dir, "packed_sft*.bin")
-            ))
-            mask_patterns = sorted(glob.glob(
-                os.path.join(data_dir, "packed_sft_mask*.bin")
-            ))
 
         if not token_patterns:
-            raise FileNotFoundError(f"No packed SFT data found in {data_dir}")
+            raise FileNotFoundError(
+                f"No sft_{split}_tokens*.bin files found in {data_dir}. "
+                f"Run data/pack_sft.py first."
+            )
+
+        # data/pack_sft.py stores uint32 token ids when vocab_size > 65536
+        # (see dtype_t in pack_worker_shard()); read the actual dtype from
+        # the manifest instead of hardcoding uint16, or ids above 65535
+        # silently corrupt/misalign for any tokenizer with a larger vocab
+        # (matches the fix already applied in train_sft.py's
+        # PackedSFTDataLoader).
+        dtype_t = np.dtype("uint16")
+        manifests = sorted(glob.glob(os.path.join(data_dir, "sft_manifest*.json")))
+        if manifests:
+            with open(manifests[0], "r") as _f:
+                dtype_t = np.dtype(json.load(_f).get("dtype_t", "uint16"))
 
         # Load memmaps
-        self.token_memmaps = [np.memmap(p, dtype=np.uint16, mode="r") for p in token_patterns]
+        self.token_memmaps = [np.memmap(p, dtype=dtype_t, mode="r") for p in token_patterns]
         if mask_patterns:
             self.mask_memmaps = [np.memmap(p, dtype=np.uint8, mode="r") for p in mask_patterns]
         else:

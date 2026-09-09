@@ -2556,6 +2556,18 @@ bash hivemind/run.sh worker 192.168.1.100:5678 \
 
 ### 17B. SFT with Hivemind
 
+> **Data compatibility fix:** `train_sft_hivemind.py`'s `PackedSFTLoader`
+> previously searched for `packed_sft_*.bin`/`packed_sft_mask_*.bin` files
+> that `data/pack_sft.py` never produces (it writes
+> `sft_{split}_tokens*.bin` / `sft_{split}_mask*.bin`) and always assumed
+> `uint16` token ids — so it could never load real packed SFT data, and
+> would have silently corrupted token ids for any tokenizer with
+> vocab_size > 65536. Both are fixed: file discovery now matches
+> `data/pack_sft.py`'s actual output, and the on-disk dtype is read from
+> `sft_manifest*.json` (`dtype_t`) the same way `train_sft.py` does. Point
+> `--data-dir` at the output of `data/pack_sft.py` as shown below — no
+> separate hivemind-specific packing step exists or is needed.
+
 ```bash
 # Bootstrap
 bash hivemind/run.sh sft-bootstrap \
