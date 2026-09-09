@@ -70,6 +70,7 @@ import itertools
 import json
 import os
 import re
+import selectors
 import shutil
 import subprocess
 import sys
@@ -533,6 +534,7 @@ async def _crawl_raw_batch_async(category: str, byte_budget: int, raw_path: str,
     written_bytes = 0
     seen_urls = set()
     queries = TOPIC_SEEDS.get(category, [category])
+    consecutive_empty_queries = 0
 
     async with stdio_client(server_params) as (read, write):
         async with ClientSession(read, write) as session:
@@ -542,10 +544,15 @@ async def _crawl_raw_batch_async(category: str, byte_budget: int, raw_path: str,
                 for query in itertools.cycle(queries):
                     if written_bytes >= byte_budget:
                         break
+                    bytes_before_query = written_bytes
                     try:
                         hits = await scraper.search(query, max_results=max_results_per_query)
                     except Exception as e:
                         log_warn(f"search failed for {query!r}: {e}")
+                        consecutive_empty_queries += 1
+                        if consecutive_empty_queries >= len(queries):
+                            log_warn(f"[{category}] every seed query made no progress; stopping crawl")
+                            break
                         continue
                     for hit in hits:
                         if written_bytes >= byte_budget:
@@ -570,11 +577,14 @@ async def _crawl_raw_batch_async(category: str, byte_budget: int, raw_path: str,
                                 f"[{category}] raw crawl: {written_bytes/1024**2:.1f} MB "
                                 f"/ {byte_budget/1024**2:.1f} MB", _Ansi.B_CYAN)
                             print(msg, end="\r")
-                    # itertools.cycle over a small finite list forever would
-                    # spin if every query keeps failing/returning nothing;
-                    # bail once we've gone through all queries with zero
-                    # progress rather than looping forever.
-                    if len(seen_urls) == 0 and query == queries[-1]:
+                    if written_bytes == bytes_before_query:
+                        consecutive_empty_queries += 1
+                    else:
+                        consecutive_empty_queries = 0
+                    # itertools.cycle would otherwise keep retrying exhausted,
+                    # blocked, or irrelevant seed queries indefinitely.
+                    if consecutive_empty_queries >= len(queries):
+                        log_warn(f"[{category}] every seed query made no progress; stopping crawl")
                         break
     print()
     return written_bytes
@@ -844,10 +854,27 @@ def _py_compile_check(script_path: str) -> Optional[str]:
     return None if result.returncode == 0 else (result.stderr or result.stdout)
 
 
+def _validate_generated_script(script_path: str, require_hf_loader: bool = False) -> Optional[str]:
+    """Reject compilable prose or scripts missing required pipeline behavior."""
+    try:
+        with open(script_path, "r", encoding="utf-8") as handle:
+            source = handle.read()
+    except OSError as exc:
+        return str(exc)
+    if require_hf_loader and "load_dataset(" not in source:
+        return "generated script does not load a Hugging Face dataset"
+    if require_hf_loader and "streaming=True" not in source:
+        return "generated script does not use streaming=True"
+    if "ShardWriter" not in source or "RESULT_JSON:" not in source:
+        return "generated script is missing required shard writing or result reporting"
+    return None
+
+
 def generate_and_validate_script(prompt_fn, script_path: str, max_repair: int = 2,
                                   prior_error: Optional[str] = None,
                                   log_path: Optional[str] = None,
-                                  attempt_label: str = "") -> bool:
+                                  attempt_label: str = "",
+                                  require_hf_loader: bool = False) -> bool:
     """prompt_fn(prior_error) -> prompt string. Generates, compiles, and on
     failure re-prompts with the exact error up to max_repair times. Returns
     True if a compiling script now exists at script_path.
@@ -866,7 +893,8 @@ def generate_and_validate_script(prompt_fn, script_path: str, max_repair: int = 
         code = _extract_code_block(response)
         with open(script_path, "w", encoding="utf-8") as f:
             f.write(code)
-        error = _py_compile_check(script_path)
+        error = _py_compile_check(script_path) or _validate_generated_script(
+            script_path, require_hf_loader=require_hf_loader)
         if error is None:
             log_success(f"codegen: {os.path.basename(script_path)} compiles OK "
                         f"({attempt + 1} attempt(s))")
@@ -903,7 +931,8 @@ _ROW_ERROR_REPEAT_THRESHOLD = 5
 
 
 def run_generated_script(script_path: str, target_size: str, out_dir: str, category: str,
-                          min_doc_chars: int, log_path: str, extra_args: Optional[list] = None) -> dict:
+                          min_doc_chars: int, log_path: str, extra_args: Optional[list] = None,
+                          timeout_sec: float = 1800.0, idle_timeout_sec: float = 300.0) -> dict:
     """Runs the generated script as a plain subprocess, streaming its output
     live to both the console and a log file (so a long run can be tailed),
     and parses the trailing RESULT_JSON line for a manifest entry. Also
@@ -935,8 +964,26 @@ def run_generated_script(script_path: str, target_size: str, out_dir: str, categ
         p for p in (script_dir, run_env.get("PYTHONPATH")) if p)
     with open(log_path, "w", encoding="utf-8") as log_fh:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                 text=True, bufsize=1, env=run_env)
-        for line in proc.stdout:
+                                 text=True, bufsize=1, env=run_env,
+                                 start_new_session=True)
+        selector = selectors.DefaultSelector()
+        selector.register(proc.stdout, selectors.EVENT_READ)
+        started_at = last_output_at = time.monotonic()
+        while proc.poll() is None:
+            now = time.monotonic()
+            if now - started_at >= timeout_sec or now - last_output_at >= idle_timeout_sec:
+                kind = "overall runtime" if now - started_at >= timeout_sec else "output inactivity"
+                fatal_error = f"{kind} timeout ({timeout_sec if kind == 'overall runtime' else idle_timeout_sec:.0f}s)"
+                log_warn(f"run: {fatal_error}; terminating stalled script")
+                proc.terminate()
+                break
+            events = selector.select(timeout=min(1.0, max(0.1, idle_timeout_sec - (now - last_output_at))))
+            if not events:
+                continue
+            line = proc.stdout.readline()
+            if not line:
+                continue
+            last_output_at = time.monotonic()
             sys.stdout.write(_colorize_passthrough(line))
             log_fh.write(line)  # log file always gets the plain, uncolored line
             tail_lines.append(line)
@@ -971,7 +1018,12 @@ def run_generated_script(script_path: str, target_size: str, out_dir: str, categ
                     result_json = json.loads(line[len("RESULT_JSON:"):].strip())
                 except json.JSONDecodeError:
                     pass
-        proc.wait()
+        selector.close()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
     if proc.returncode != 0:
         log_warn(f"run: script exited with code {proc.returncode} "
                  f"(see {log_path}) -- using whatever RESULT_JSON it printed, if any")
@@ -1165,7 +1217,9 @@ def post_filter_shards(
 
 def generate_validate_and_run(prompt_fn, script_path: str, target_size: str, out_dir: str,
                                category: str, min_doc_chars: int, log_path: str,
-                               extra_args: Optional[list] = None, max_repair: int = 2) -> dict:
+                               extra_args: Optional[list] = None, max_repair: int = 2,
+                               timeout_sec: float = 1800.0, idle_timeout_sec: float = 300.0,
+                               require_hf_loader: bool = False) -> dict:
     """Ties generate -> compile-validate -> run into one repair loop. A
     failure at EITHER stage (compile error, or a runtime "[FATAL ERROR
     CAUGHT]"/crash/zero-output from the actual run) is fed back into
@@ -1180,7 +1234,8 @@ def generate_validate_and_run(prompt_fn, script_path: str, target_size: str, out
     for attempt in range(max_repair + 1):
         ok = generate_and_validate_script(
             prompt_fn, script_path, max_repair=0, prior_error=prior_error,
-            log_path=log_path, attempt_label=f"attempt {attempt + 1}/{max_repair + 1}")
+            log_path=log_path, attempt_label=f"attempt {attempt + 1}/{max_repair + 1}",
+            require_hf_loader=require_hf_loader)
         if not ok:
             # generate_and_validate_script with max_repair=0 only fails on a
             # compile error with no more compile-retries left; treat that
@@ -1193,7 +1248,8 @@ def generate_validate_and_run(prompt_fn, script_path: str, target_size: str, out
 
         result = run_generated_script(
             script_path, target_size, out_dir, category, min_doc_chars,
-            log_path=log_path, extra_args=extra_args,
+            log_path=log_path, extra_args=extra_args, timeout_sec=timeout_sec,
+            idle_timeout_sec=idle_timeout_sec,
         )
         if result.get("error") is None:
             return result
@@ -1203,7 +1259,8 @@ def generate_validate_and_run(prompt_fn, script_path: str, target_size: str, out
         if _try_known_autofix(script_path, result["error"]):
             result = run_generated_script(
                 script_path, target_size, out_dir, category, min_doc_chars,
-                log_path=log_path, extra_args=extra_args,
+                log_path=log_path, extra_args=extra_args, timeout_sec=timeout_sec,
+                idle_timeout_sec=idle_timeout_sec,
             )
             if result.get("error") is None:
                 return result
@@ -1362,6 +1419,7 @@ def run_category_public(category: str, budget_bytes: int, out_dir: str, mode: st
                     sample["columns"], sample["rows"], prior_error=err),
                 script_path, f"{remaining}B", out_dir, category, min_doc_chars,
                 log_path=os.path.join(logs_dir, f"{safe_name}.log"),
+                require_hf_loader=True,
             )
         if result.get("actual_bytes", 0) <= 0:
             log_warn(f"[{category}] {dataset_id} produced no usable data after "

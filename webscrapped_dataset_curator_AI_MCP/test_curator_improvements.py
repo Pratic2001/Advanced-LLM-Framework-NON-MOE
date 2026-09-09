@@ -229,6 +229,44 @@ def test_dataset_quality_scorer():
     return True
 
 
+def test_hf_discovery_relevance_gate():
+    """Evaluation datasets and fuzzy unrelated hits must not enter codegen."""
+    print("\n" + "="*70)
+    print("TEST 4: HF Discovery Relevance Gate")
+    print("="*70)
+
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "agent"))
+    from public_sources import is_relevant_training_dataset
+
+    class Dataset:
+        def __init__(self, dataset_id, description="", tags=None):
+            self.id = dataset_id
+            self.description = description
+            self.tags = tags or []
+
+    relevant = Dataset(
+        "open-corpus/physics-textbooks",
+        "A curated physics training corpus with textbooks and explanations.",
+        ["physics", "pretraining"],
+    )
+    benchmark = Dataset(
+        "org/gsm8k",
+        "Mathematical reasoning benchmark for evaluation.",
+        ["benchmark", "evaluation"],
+    )
+    unrelated = Dataset(
+        "org/recipes",
+        "A collection of cooking recipes for language-model training.",
+        ["cooking"],
+    )
+
+    assert is_relevant_training_dataset(relevant, "physics"), "relevant corpus rejected"
+    assert not is_relevant_training_dataset(benchmark, "math"), "benchmark accepted"
+    assert not is_relevant_training_dataset(unrelated, "physics"), "unrelated result accepted"
+    print("✓ Relevance gate accepts topical training data and rejects benchmarks/noise")
+    return True
+
+
 def test_memory_efficiency():
     """Test that dedup maintains reasonable memory during large processing."""
     print("\n" + "="*70)
@@ -296,6 +334,7 @@ def main():
         ("Dedup Incremental Checkpointing", test_dedup_incremental_checkpointing),
         ("Parallel Quality Filter", test_parallel_quality_filter),
         ("Dataset Quality Scorer", test_dataset_quality_scorer),
+        ("HF Discovery Relevance", test_hf_discovery_relevance_gate),
         ("Memory Efficiency", test_memory_efficiency),
     ]
     

@@ -21,6 +21,7 @@ Public contract (mirrors extract_content()'s shape):
                    "columns": [...],
                    "prompt": str | None, "answer": str | None},
     }
+
 """
 
 from __future__ import annotations
@@ -31,9 +32,52 @@ import os
 import tempfile
 import json
 import hashlib
+import re
 from typing import Dict, Iterator, List, Optional, Tuple
 
 log = logging.getLogger("dataset_agent.public_sources")
+
+# Evaluation-only corpora often rank highly in Hub search, but training on
+# them contaminates evaluations and does not satisfy a topic data request.
+_EVALUATION_DATASET_RE = re.compile(
+    r"\b(?:benchmark|evaluation|eval(?:uation)?|test(?:ing)?|leaderboard|"
+    r"mmlu|gsm8k|hellaswag|arc[-_ ]?(?:easy|challenge)?|truthfulqa|"
+    r"winogrande|lambada|mbpp|humaneval|squad)\b",
+    re.IGNORECASE,
+)
+_QUERY_STOP_WORDS = frozenset({
+    "and", "the", "for", "with", "data", "dataset", "training", "corpus",
+    "text", "qa", "of", "in", "on", "to",
+})
+
+
+def _dataset_metadata_text(dataset) -> str:
+    """Return the searchable public metadata exposed by huggingface_hub."""
+    fields = ("id", "author", "description", "tags", "cardData", "card_data")
+    values = []
+    for field in fields:
+        value = getattr(dataset, field, None)
+        if isinstance(value, str):
+            values.append(value)
+        elif isinstance(value, (list, tuple)):
+            values.extend(str(item) for item in value)
+        elif isinstance(value, dict):
+            values.extend(f"{key} {item}" for key, item in value.items())
+    return " ".join(values).lower()
+
+
+def is_relevant_training_dataset(dataset, query: str) -> bool:
+    """Keep only topical, non-evaluation candidates from Hub search results."""
+    metadata = _dataset_metadata_text(dataset)
+    if not metadata or _EVALUATION_DATASET_RE.search(metadata):
+        return False
+    query_terms = {
+        term for term in re.findall(r"[a-z0-9]+", query.lower())
+        if len(term) >= 3 and term not in _QUERY_STOP_WORDS
+    }
+    # A Hub text search is fuzzy and may return unrelated popular datasets.
+    # Require at least one meaningful topic term in public metadata.
+    return bool(query_terms & set(re.findall(r"[a-z0-9]+", metadata)))
 
 # ---------------------------------------------------------------------------
 # Column-name heuristics
@@ -189,7 +233,7 @@ def row_to_record(row: dict, source_label: str, dataset_id: str, ref: str,
 # ---------------------------------------------------------------------------
 
 def discover_hf_datasets(query: str, limit: int = 5) -> list:
-    """Search the Hugging Face Hub for dataset ids matching a query."""
+    """Search Hub for topical training datasets, excluding evaluation corpora."""
     try:
         from huggingface_hub import HfApi
     except ImportError:
@@ -197,8 +241,18 @@ def discover_hf_datasets(query: str, limit: int = 5) -> list:
         return []
     try:
         api = HfApi(token=os.environ.get("HF_TOKEN"))
-        results = api.list_datasets(search=query, limit=limit, sort="downloads", direction=-1)
-        return [d.id for d in results]
+        # Fetch extra candidates because relevance filtering intentionally
+        # removes benchmark/test datasets that dominate download rankings.
+        results = api.list_datasets(
+            search=query, limit=max(limit * 5, limit), sort="downloads", direction=-1
+        )
+        accepted = []
+        for dataset in results:
+            if is_relevant_training_dataset(dataset, query):
+                accepted.append(dataset.id)
+            if len(accepted) >= limit:
+                break
+        return accepted
     except Exception as e:
         log.warning(f"[hf] dataset search failed for {query!r}: {e}")
         return []

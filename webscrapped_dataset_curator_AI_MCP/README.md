@@ -204,6 +204,13 @@ python agent/codegen_pipeline.py --target-size 500MB --public-only \
     --categories web,knowledge,math --out-dir ./data --mode pretrain
 ```
 
+`--public-only` discovery filters Hub results by public metadata before
+sampling: it requires a topic-term match and rejects benchmark/evaluation
+datasets (for example MMLU, GSM8K, HumanEval, and SQuAD). Generated extractor
+scripts are compile- and contract-validated, and are terminated if they emit
+no output for five minutes or exceed a 30-minute total runtime, so a stalled
+Hub stream cannot block the curator indefinitely.
+
 Then pack as usual:
 ```bash
 python pack_dataset.py --data-dir ./data ...
