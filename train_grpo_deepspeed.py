@@ -67,6 +67,7 @@ from model import ModelConfig, TransformerForCausalLM, add_architecture_args, ap
 from atomic_io import atomic_symlink, atomic_torch_save, atomic_write_json, load_torch_checkpoint
 from shutdown import install_signal_handlers, should_stop
 from logging_utils import setup_logging, get_logger, log_event
+from utils.pipeline_parallel import is_heterogeneous_cluster
 
 # Re-use the GRPO machinery so this script stays focused on the engine swap.
 from train_grpo import (
@@ -260,6 +261,16 @@ def print_audit(info: dict, n_params: int):
     print(f"\n  Model:       {n_params/1e9:.3f}B params  "
           f"({model_bf16_gb:.1f} GB bf16 weights)")
     print(f"  Total VRAM:  {total_vram_gb:.1f} GB across {len(info['gpus'])} GPU(s)")
+    if is_heterogeneous_cluster(info["gpus"]):
+        names = sorted({g["name"] for g in info["gpus"]})
+        vrams = [g["vram_gb"] for g in info["gpus"]]
+        hetero_reason = f"{', '.join(names)}; VRAM {min(vrams):.0f}-{max(vrams):.0f} GB"
+        print(f"  [AutoConfig] Heterogeneous GPUs detected ({hetero_reason}). "
+              f"ZeRO sharding below is sized for the SMALLEST GPU's VRAM so every "
+              f"replica fits; true layer-wise pipeline parallelism (which would let "
+              f"bigger GPUs host more layers) isn't supported for this trainer -- see "
+              f"--pipeline-parallel for details, or use train_pretrain_deepspeed.py / "
+              f"train_sft_deepspeed.py which do support it.")
     print(sep + "\n")
 
 
@@ -711,6 +722,16 @@ def train(args):
     if master:
         print_audit(hw, n_params)
         print(f"Loaded SFT checkpoint: {n_params:,} params ({n_params/1e9:.3f}B)")
+
+    if args.pipeline_parallel == "on":
+        raise RuntimeError(
+            "--pipeline-parallel on is not supported in train_grpo_deepspeed.py: "
+            "GRPO's rollout/generation pass doesn't map onto DeepSpeed's "
+            "PipelineModule train_batch() schedule. Use train_pretrain_deepspeed.py "
+            "or train_sft_deepspeed.py for true pipeline parallelism, or omit this "
+            "flag (ZeRO data-parallelism, sized for the smallest GPU, is used here "
+            "automatically)."
+        )
 
     # ----------------------------------------------------------------- LoRA
     is_lora = args.lora
@@ -1166,6 +1187,13 @@ def parse_args():
                    help="Force CPU offload of optimizer states (auto-enabled when VRAM is tight)")
     p.add_argument("--cpu-offload-param", action="store_true",
                    help="Force CPU offload of model parameters (ZeRO-3 only)")
+    p.add_argument("--pipeline-parallel", default="auto", choices=["auto", "off", "on"],
+                   help="GRPO's rollout/generation pass doesn't map onto DeepSpeed's "
+                        "PipelineModule schedule, so this trainer only ever runs ZeRO "
+                        "data-parallelism (auto/off are equivalent here). Heterogeneous "
+                        "GPUs are still handled by sizing ZeRO shards for the smallest "
+                        "card. 'on' raises an error -- use train_pretrain_deepspeed.py "
+                        "or train_sft_deepspeed.py for true pipeline parallelism.")
 
     # DeepSpeed launcher
     p.add_argument("--local_rank", type=int, default=-1,

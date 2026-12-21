@@ -70,6 +70,9 @@ from optim.lr_schedule import build_scheduler
 from atomic_io import atomic_symlink, atomic_torch_save, atomic_write_json, load_torch_checkpoint
 from logging_utils import setup_logging, get_logger, log_event
 from shutdown import install_signal_handlers, should_stop
+from utils.pipeline_parallel import (
+    decide_parallelism_strategy, build_causal_lm_pipeline, make_pipeline_data_iter,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -511,6 +514,7 @@ def build_ds_config(
     cpu_offload_optimizer: bool,
     cpu_offload_param: bool,
     gpu_info: List[dict],
+    pipeline_mode: bool = False,
 ) -> dict:
     """
     Construct a complete deepspeed config dict.
@@ -629,22 +633,28 @@ def build_ds_config(
     # ---- assemble
     #
     # IMPORTANT: gradient_accumulation_steps is set to 1 in the DS config
-    # because the training loop below does its OWN manual accumulation
-    # (N micro-batches of forward+backward, then a single engine.step()).
-    # If we left gradient_accumulation_steps=N in the config, DeepSpeed
-    # would ALSO try to count micro-batches internally -- but since
-    # engine.step() is only called once per N microbatches, DS's
-    # is_gradient_accumulation_boundary() would fire on the very first
-    # step() (after just 1 microbatch from its perspective) and then
-    # never fire again. The optimizer would then either step too early
-    # (on partial accumulation) or not step at all.
+    # (non-pipeline mode) because the training loop below does its OWN
+    # manual accumulation (N micro-batches of forward+backward, then a
+    # single engine.step()). If we left gradient_accumulation_steps=N in
+    # the config, DeepSpeed would ALSO try to count micro-batches
+    # internally -- but since engine.step() is only called once per N
+    # microbatches, DS's is_gradient_accumulation_boundary() would fire on
+    # the very first step() (after just 1 microbatch from its perspective)
+    # and then never fire again. The optimizer would then either step too
+    # early (on partial accumulation) or not step at all.
     #
     # Setting gas=1 here disables DS's internal accumulation counter
     # while keeping the rest of the DS pipeline (ZeRO, bf16, fused
     # optimizer, scheduler) intact. The outer loop drives the cadence.
+    #
+    # In pipeline mode this is inverted: `engine.train_batch()` IS the
+    # loop that pulls `gradient_accumulation_steps` micro-batches from the
+    # data iterator and drives forward/backward/step internally, so the
+    # real value must be set here instead of 1.
+    gas = args.grad_accum_steps if pipeline_mode else 1
     cfg = {
         "train_micro_batch_size_per_gpu": args.batch_size,
-        "gradient_accumulation_steps":    1,
+        "gradient_accumulation_steps":    gas,
         "gradient_clipping":              grad_clip,
         "steps_per_print":                args.log_interval,
         "wall_clock_breakdown":           False,
@@ -1125,6 +1135,106 @@ def smoke_test():
 # -- MAIN (DeepSpeed training loop) -------------------------------------------
 # ---------------------------------------------------------------------------
 
+def train_pipeline_loop(
+    engine, scheduler, train_loader, val_loader, args, master, device,
+    log, hw, config, recipe, pp_plan, n_params,
+    start_step, best_val_loss, total_tokens, tokens_per_step, use_wandb,
+):
+    """
+    Training loop for pipeline-parallel runs. `engine.train_batch(data_iter)`
+    replaces the manual forward/backward/grad-accum loop used for pure ZeRO
+    data-parallelism: it pulls `gradient_accumulation_steps` micro-batches
+    from `data_iter` itself and does forward + backward + optimizer step
+    atomically, scheduled across the `pp_plan.num_stages` pipeline stages.
+    """
+    world_size = pp_plan.dp_size * pp_plan.num_stages
+    train_iter = make_pipeline_data_iter(train_loader, device)
+
+    engine.train()
+    t0 = time.perf_counter()
+    loss_accum = 0.0
+    interrupted = False
+    step = start_step
+    for step in range(start_step, args.max_steps):
+        if should_stop(device, world_size):
+            interrupted = True
+            if master:
+                print(f"\n[Shutdown] requested at step {step} — saving final checkpoint …")
+                log_event(log, "shutdown_requested", step=step)
+            break
+
+        lr = get_lr(step, scheduler)
+        for pg in engine.optimizer.param_groups:
+            pg["lr"] = lr
+
+        loss = engine.train_batch(data_iter=train_iter)
+        loss_accum += loss.item()
+        total_tokens += tokens_per_step
+
+        if master and step % args.log_interval == 0:
+            t1 = time.perf_counter()
+            tok_per_sec = tokens_per_step * args.log_interval / max(t1 - t0, 1e-9)
+            peak = sum(g["peak_tflops"] for g in hw["gpus"]) * 1e12
+            mfu = (6 * n_params * tok_per_sec) / max(peak, 1.0)
+            loss_display = loss_accum / args.log_interval
+            loss_accum = 0.0
+            grad_norm = 0.0
+            try:
+                grad_norm = engine.get_global_grad_norm() or 0.0
+            except Exception:
+                pass
+            print(
+                f"step {step:7d} | loss {loss_display:.4f} | lr {lr:.2e} | "
+                f"grad {grad_norm:.3f} | {tok_per_sec/1e3:.1f}k tok/s | "
+                f"mfu {mfu*100:.2f}%  [pipeline x{pp_plan.num_stages}]"
+            )
+            if use_wandb:
+                import wandb
+                wandb.log({
+                    "train/loss":         loss_display,
+                    "train/lr":           lr,
+                    "train/grad_norm":    grad_norm,
+                    "perf/tokens_per_sec": tok_per_sec,
+                    "perf/mfu_pct":       mfu * 100,
+                }, step=step)
+            t0 = t1
+
+        if step % args.eval_interval == 0 and step > start_step:
+            val_iter = make_pipeline_data_iter(val_loader, device)
+            with torch.no_grad():
+                val_loss_t = engine.eval_batch(data_iter=val_iter, compute_loss=True, bcast_loss=True)
+            val_loss = val_loss_t.item() if hasattr(val_loss_t, "item") else float(val_loss_t)
+            if master:
+                improved = " [improved]" if val_loss < best_val_loss else ""
+                print(f"  [eval] step {step:7d} | val_loss {val_loss:.4f}{improved}")
+                if use_wandb:
+                    import wandb
+                    wandb.log({"val/loss": val_loss}, step=step)
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+            engine.train()
+
+        if step % args.ckpt_interval == 0 and step > start_step:
+            save_ds_checkpoint(engine, step, total_tokens, args,
+                               args.out_dir, config, best_val_loss, recipe=recipe)
+            if master:
+                prune_checkpoints(args.out_dir, keep=args.keep_ckpts)
+
+    final_step = step if interrupted else args.max_steps
+    save_ds_checkpoint(engine, final_step, total_tokens, args,
+                       args.out_dir, config, best_val_loss, recipe=recipe)
+    if master:
+        if interrupted:
+            print(f"\n[Shutdown] checkpoint saved at step {final_step}. "
+                  f"Resume with --resume {os.path.join(args.out_dir, 'latest_ds')}")
+            log_event(log, "shutdown_checkpoint_saved", step=final_step)
+        else:
+            print(f"\nTraining complete. Best val loss: {best_val_loss:.4f}")
+            log_event(log, "training_complete", step=final_step, best_val_loss=best_val_loss)
+        if use_wandb:
+            import wandb; wandb.finish()
+
+
 def train(args):
     # DeepSpeed initialises its own process group -- don't call dist.init manually
     local_rank  = int(os.environ.get("LOCAL_RANK", 0))
@@ -1134,6 +1244,14 @@ def train(args):
 
     torch.cuda.set_device(local_rank)
     device = torch.device(f"cuda:{local_rank}")
+
+    # Initialise the process group up front. Normally DeepSpeed does this
+    # lazily inside deepspeed.initialize(), but PipelineModule's constructor
+    # needs a process group to already exist (it calls dist.new_group()
+    # itself), so we must initialise before potentially building one.
+    # Calling this again inside deepspeed.initialize() later is a no-op.
+    import deepspeed
+    deepspeed.init_distributed()
 
     # Ensure the process group is torn down even if an exception unwinds train().
     atexit.register(lambda: dist.destroy_process_group() if dist.is_initialized() else None)
@@ -1221,9 +1339,35 @@ def train(args):
     if master:
         print_audit(hw, n_params)
 
-    # ---------------------------------------------------------------- gradient checkpointing
-    if args.gradient_checkpointing:
-        model.model.enable_gradient_checkpointing()
+    # ---------------------------------------------------------------- parallelism strategy
+    # Auto-decide pipeline-parallel (layers split across GPUs, VRAM-weighted)
+    # vs. pure ZeRO data-parallelism, based on the hardware audit above,
+    # model size, and how many micro-batches/step we have to amortize the
+    # pipeline bubble.
+    pp_plan = decide_parallelism_strategy(
+        hw["gpus"], n_params, world_size, args.grad_accum_steps, config,
+        force_mode=args.pipeline_parallel, force_num_stages=args.pipeline_stages,
+    )
+    pp_plan.log(master=master)
+
+    if pp_plan.use_pipeline:
+        # Pipeline parallelism splits LAYERS across GPUs -- rebuild as a
+        # DeepSpeed PipelineModule (gradient checkpointing is wired in per
+        # decoder-layer stage below) instead of the plain dense model.
+        del model
+        model = build_causal_lm_pipeline(
+            config, pp_plan.num_stages, pp_plan.gpu_vram_gb,
+            gradient_checkpointing=args.gradient_checkpointing,
+            z_loss_weight=args.z_loss_weight,
+        )
+        if args.compile:
+            if master:
+                print("[compile] torch.compile is not supported with pipeline parallelism -- skipping.")
+            args.compile = False
+    else:
+        # ---------------------------------------------------------- gradient checkpointing
+        if args.gradient_checkpointing:
+            model.model.enable_gradient_checkpointing()
 
     # ---------------------------------------------------------------- torch.compile
     # Apply BEFORE deepspeed.initialize so the DeepSpeedEngine wraps an
@@ -1245,17 +1389,28 @@ def train(args):
     _use_cudagraphs = args.compile and args.compile_mode == "reduce-overhead"
 
     # ---------------------------------------------------------------- ZeRO selection
-    zero_stage, cpu_offload_opt, cpu_offload_param = select_zero_stage_and_offload(
-        hw, n_params, world_size,
-        force_stage=args.zero_stage,
-        force_cpu_offload_optimizer=args.cpu_offload_optimizer,
-        force_cpu_offload_param=args.cpu_offload_param,
-    )
+    if pp_plan.use_pipeline:
+        # DeepSpeed's pipeline engine only supports ZeRO-0/1: ZeRO-2/3
+        # shard parameters/gradients across the DP group, which conflicts
+        # with pipeline parallelism's own layer sharding across stages.
+        zero_stage = min(args.zero_stage, 1) if args.zero_stage else 1
+        cpu_offload_opt   = args.cpu_offload_optimizer
+        cpu_offload_param = False
+        if master:
+            print(f"[AutoConfig] Pipeline parallelism active -- ZeRO capped at stage {zero_stage} "
+                  f"cpu_offload_opt={cpu_offload_opt}")
+    else:
+        zero_stage, cpu_offload_opt, cpu_offload_param = select_zero_stage_and_offload(
+            hw, n_params, world_size,
+            force_stage=args.zero_stage,
+            force_cpu_offload_optimizer=args.cpu_offload_optimizer,
+            force_cpu_offload_param=args.cpu_offload_param,
+        )
 
-    if master:
-        print(f"[AutoConfig] Selected ZeRO-{zero_stage}  "
-              f"cpu_offload_opt={cpu_offload_opt}  "
-              f"cpu_offload_param={cpu_offload_param}")
+        if master:
+            print(f"[AutoConfig] Selected ZeRO-{zero_stage}  "
+                  f"cpu_offload_opt={cpu_offload_opt}  "
+                  f"cpu_offload_param={cpu_offload_param}")
 
     # ---------------------------------------------------------------- auto LR scaling
     if not args.resume and not args.no_lr_scale:
@@ -1272,7 +1427,7 @@ def train(args):
     # ---------------------------------------------------------------- DS config
     ds_cfg = build_ds_config(
         args, zero_stage, cpu_offload_opt, cpu_offload_param,
-        gpu_info=hw["gpus"],
+        gpu_info=hw["gpus"], pipeline_mode=pp_plan.use_pipeline,
     )
 
     if master:
@@ -1377,17 +1532,33 @@ def train(args):
             print(f"[W&B] disabled: {e}")
 
     # ---------------------------------------------------------------- accounting
+    # Pipeline parallelism replicates data only across the DP axis (dp_size
+    # GPUs see distinct data; the other `num_stages` GPUs hold different
+    # LAYERS of the same data), so throughput/effective-batch accounting
+    # must use dp_size instead of world_size in that mode.
+    data_parallel_size = pp_plan.dp_size if pp_plan.use_pipeline else world_size
     tokens_per_step = (
-        args.batch_size * args.seq_len * args.grad_accum_steps * world_size
+        args.batch_size * args.seq_len * args.grad_accum_steps * data_parallel_size
     )
     # Each outer loop iteration is now one optimizer step (grad accum
     # is driven by hand inside the loop), so tokens_per_step is the
     # right unit for both loss averaging and throughput reporting.
     if master:
         print(f"Tokens / optimizer step : {tokens_per_step:,}")
-        print(f"Effective batch size    : {args.batch_size * args.grad_accum_steps * world_size}")
+        print(f"Effective batch size    : {args.batch_size * args.grad_accum_steps * data_parallel_size}")
         print(f"Max steps               : {args.max_steps:,}")
         print(f"Checkpoint every        : {args.ckpt_interval:,} steps\n")
+
+    if pp_plan.use_pipeline:
+        train_pipeline_loop(
+            engine=engine, scheduler=scheduler, train_loader=train_loader,
+            val_loader=val_loader, args=args, master=master, device=device,
+            log=log, hw=hw, config=config, recipe=recipe, pp_plan=pp_plan,
+            n_params=n_params, start_step=start_step, best_val_loss=best_val_loss,
+            total_tokens=total_tokens, tokens_per_step=tokens_per_step,
+            use_wandb=use_wandb,
+        )
+        return
 
     # ================================================================ LOOP
     engine.train()
@@ -1624,6 +1795,15 @@ def parse_args():
     p.add_argument("--cpu-offload-param", action="store_true",
                    help="Force CPU offload of model parameters (ZeRO-3 only; "
                         "auto-enabled only when VRAM is very tight)")
+
+    # Pipeline parallelism (auto-selected if not specified)
+    p.add_argument("--pipeline-parallel", default="auto", choices=["auto", "on", "off"],
+                   help="'auto' (default): split layers across GPUs instead of ZeRO when "
+                        "the GPUs are heterogeneous (e.g. a 4090 + a 5080) or the model "
+                        "doesn't fit under ZeRO-3. 'on': force it. 'off': always use ZeRO.")
+    p.add_argument("--pipeline-stages", type=int, default=None,
+                   help="Force this many pipeline stages (default: auto, = world_size). "
+                        "Must evenly divide the number of GPUs.")
 
     # checkpointing
     p.add_argument("--out-dir",       default="./checkpoints_ds")
